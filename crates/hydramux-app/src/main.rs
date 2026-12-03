@@ -42,11 +42,11 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, MessageBoxW,
-    PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CW_USEDEFAULT,
-    MB_ICONERROR, MB_OK, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
+    MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, CW_USEDEFAULT, MB_ICONERROR, MB_OK, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
+    WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SIZE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 #[derive(RustEmbed)]
@@ -207,6 +207,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 fn main() -> anyhow::Result<()> {
+    unsafe {
+        if let Ok(existing) = FindWindowW(w!("HydraMuxWindowClass"), PCWSTR::null()) {
+            if !existing.0.is_null() {
+                let _ = ShowWindow(existing, SW_SHOW);
+                let _ = SetForegroundWindow(existing);
+                return Ok(());
+            }
+        }
+    }
     let state = Arc::new(AppState::new());
     let rt = tokio::runtime::Runtime::new()?;
 

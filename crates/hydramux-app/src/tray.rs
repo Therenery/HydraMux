@@ -79,8 +79,8 @@ pub unsafe fn apply_window_icon(hwnd: HWND) {
 
 pub unsafe fn add_tray_icon(hwnd: HWND) {
     let sm_sz = GetSystemMetrics(SM_CXSMICON).max(16);
-    let hicon = ensure_icon_file("tray.ico", TRAY_ICO)
-        .and_then(|p| load_hicon_file(&p, sm_sz))
+    let loaded = ensure_icon_file("tray.ico", TRAY_ICO).and_then(|p| load_hicon_file(&p, sm_sz));
+    let hicon = loaded
         .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
         .unwrap_or_default();
 
@@ -96,7 +96,13 @@ pub unsafe fn add_tray_icon(hwnd: HWND) {
     let tip: Vec<u16> = "HydraMux - 多线网络聚合".encode_utf16().collect();
     let n = tip.len().min(nid.szTip.len() - 1);
     nid.szTip[..n].copy_from_slice(&tip[..n]);
-    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("data"))) {
+        let _ = std::fs::write(
+            dir.join("tray.log"),
+            format!("sm_sz={sm_sz} loaded_ico={} hicon={:?} nim_add={ok}\n", loaded.is_some(), hicon.0),
+        );
+    }
 }
 
 pub unsafe fn remove_tray_icon(hwnd: HWND) {
