@@ -1,0 +1,8 @@
+[package]
+name = "hydramux-helper"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+hydramux-core = { path = "../hydramux-core" }

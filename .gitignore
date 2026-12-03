@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+
+# Frontend dependencies and build output
+/frontend/node_modules/
+/frontend/dist/
+
+# Runtime data, credentials, and logs
+/data/
+*.dpapi
+*.log
+*.tmp
+fission_snapshot.json
+proxy_snapshot.json

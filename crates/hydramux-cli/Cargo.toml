@@ -1,0 +1,10 @@
+[package]
+name = "hydramux-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+hydramux-core = { path = "../hydramux-core" }
+tokio = { version = "1.41", features = ["full"] }

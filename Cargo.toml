@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hydramux-core",
+    "crates/hydramux-cli",
+    "crates/hydramux-helper",
+    "crates/hydramux-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
