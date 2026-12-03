@@ -7,7 +7,6 @@ import {
   Check,
   Copy,
   Cpu,
-  Network,
   Play,
   RotateCcw,
   ShieldCheck,
@@ -167,9 +166,11 @@ export default function App() {
       {/* 1. 顶部总览栏 */}
       <header className="flex flex-wrap items-center justify-between gap-4 bg-slate-900/80 border border-slate-800 rounded-2xl p-5">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-            <Network className="w-5 h-5" />
-          </div>
+          <img
+            src="/logo.svg"
+            alt="HydraMux"
+            className="w-10 h-10 rounded-xl border border-cyan-500/30 object-cover"
+          />
           <div>
             <h1 className="text-lg font-semibold tracking-tight">HydraMux</h1>
             <p className="text-xs text-slate-400">多线聚合 · Hyper-V 裂变 · 门户认证 · Clash 联动</p>

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod tray;
+
 use hydramux_core::clash::{
     default_snapshot_path, detect_conflicts, generate_js_override, generate_yaml_snippet,
     ClashScripts, ConflictReport, ScriptOptions, SystemProxyManager,
@@ -39,7 +41,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, MessageBoxW,
     PostQuitMessage, RegisterClassW, ShowWindow, TranslateMessage, CW_USEDEFAULT, MB_ICONERROR,
-    MB_OK, MSG, SW_SHOW, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    MB_OK, MSG, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 #[derive(RustEmbed)]
@@ -167,7 +170,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             LRESULT(0)
         }
+        tray::WM_TRAYICON => {
+            let ev = lparam.0 as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                tray::show_window(hwnd);
+            } else if ev == WM_RBUTTONUP {
+                if let Some(cmd) = tray::show_tray_menu(hwnd) {
+                    match cmd {
+                        tray::CMD_SHOW => tray::show_window(hwnd),
+                        tray::CMD_HIDE => tray::hide_window(hwnd),
+                        tray::CMD_EXIT => {
+                            tray::remove_tray_icon(hwnd);
+                            PostQuitMessage(0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            tray::hide_window(hwnd);
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            tray::remove_tray_icon(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -228,6 +255,8 @@ fn main() -> anyhow::Result<()> {
             hinstance,
             None,
         )?;
+        tray::apply_window_icon(hwnd);
+        tray::add_tray_icon(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
