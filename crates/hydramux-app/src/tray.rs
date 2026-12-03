@@ -1,13 +1,14 @@
+use std::path::PathBuf;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyMenu, GetCursorPos,
-    LookupIconIdFromDirectoryEx, SendMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-    HICON, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, SW_HIDE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_SETICON, WM_USER,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, LoadImageW,
+    SendMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, HICON, ICON_BIG, ICON_SMALL,
+    IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, SM_CXICON, SM_CXSMICON, SW_HIDE,
+    SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_SETICON, WM_USER,
 };
 
 pub const WM_TRAYICON: u32 = WM_USER + 1;
@@ -18,33 +19,66 @@ pub const CMD_EXIT: u32 = 1003;
 static APP_ICO: &[u8] = include_bytes!("../../../assets/app.ico");
 static TRAY_ICO: &[u8] = include_bytes!("../../../assets/tray.ico");
 
-unsafe fn load_hicon_from_ico(ico_bytes: &[u8], desired_size: i32) -> Option<HICON> {
-    let offset = LookupIconIdFromDirectoryEx(ico_bytes.as_ptr(), true, desired_size, desired_size, LR_DEFAULTCOLOR);
-    if offset <= 0 || (offset as usize) >= ico_bytes.len() {
-        return None;
-    }
-    CreateIconFromResourceEx(
-        &ico_bytes[offset as usize..],
-        true,
-        0x00030000,
-        desired_size,
-        desired_size,
-        LR_DEFAULTCOLOR,
+fn ensure_icon_file(name: &str, bytes: &[u8]) -> Option<PathBuf> {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("data");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(name);
+    let _ = std::fs::write(&path, bytes);
+    Some(path)
+}
+
+unsafe fn load_hicon_file(path: &PathBuf, size: i32) -> Option<HICON> {
+    let wpath: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = LoadImageW(
+        None,
+        PCWSTR(wpath.as_ptr()),
+        IMAGE_ICON,
+        size,
+        size,
+        LR_LOADFROMFILE,
     )
-    .ok()
+    .ok()?;
+    Some(HICON(h.0))
 }
 
 pub unsafe fn apply_window_icon(hwnd: HWND) {
-    if let Some(big) = load_hicon_from_ico(APP_ICO, 48) {
-        let _ = SendMessageW(hwnd, WM_SETICON, windows::Win32::Foundation::WPARAM(ICON_BIG as usize), windows::Win32::Foundation::LPARAM(big.0 as isize));
+    let Some(path) = ensure_icon_file("app.ico", APP_ICO) else {
+        return;
+    };
+    let big_sz = GetSystemMetrics(SM_CXICON).max(32);
+    let sm_sz = GetSystemMetrics(SM_CXSMICON).max(16);
+    if let Some(big) = load_hicon_file(&path, big_sz) {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(big.0 as isize),
+        );
     }
-    if let Some(small) = load_hicon_from_ico(APP_ICO, 16) {
-        let _ = SendMessageW(hwnd, WM_SETICON, windows::Win32::Foundation::WPARAM(ICON_SMALL as usize), windows::Win32::Foundation::LPARAM(small.0 as isize));
+    if let Some(small) = load_hicon_file(&path, sm_sz) {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_SMALL as usize),
+            LPARAM(small.0 as isize),
+        );
     }
 }
 
 pub unsafe fn add_tray_icon(hwnd: HWND) {
-    let hicon = load_hicon_from_ico(TRAY_ICO, 32).unwrap_or_default();
+    let sm_sz = GetSystemMetrics(SM_CXSMICON).max(16);
+    let hicon = ensure_icon_file("tray.ico", TRAY_ICO)
+        .and_then(|p| load_hicon_file(&p, sm_sz))
+        .unwrap_or_default();
+
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,

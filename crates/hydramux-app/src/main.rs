@@ -38,11 +38,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, MessageBoxW,
-    PostQuitMessage, RegisterClassW, ShowWindow, TranslateMessage, CW_USEDEFAULT, MB_ICONERROR,
-    MB_OK, MSG, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CW_USEDEFAULT,
+    MB_ICONERROR, MB_OK, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE,
 };
 
 #[derive(RustEmbed)]
@@ -229,6 +233,7 @@ fn main() -> anyhow::Result<()> {
     let url = format!("http://127.0.0.1:{port}");
 
     unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let hinstance = GetModuleHandleW(None)?;
         let class_name = w!("HydraMuxWindowClass");
@@ -255,6 +260,16 @@ fn main() -> anyhow::Result<()> {
             hinstance,
             None,
         )?;
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            1260 * dpi / 96,
+            840 * dpi / 96,
+            SWP_NOMOVE | SWP_NOZORDER,
+        );
         tray::apply_window_icon(hwnd);
         tray::add_tray_icon(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
