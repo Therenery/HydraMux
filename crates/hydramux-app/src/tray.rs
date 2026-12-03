@@ -1,14 +1,17 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, LoadImageW,
-    SendMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, HICON, ICON_BIG, ICON_SMALL,
-    IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, SM_CXICON, SM_CXSMICON, SW_HIDE,
-    SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_SETICON, WM_USER,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, LoadIconW,
+    LoadImageW, SendMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, HICON, ICON_BIG,
+    ICON_SMALL, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, SM_CXICON,
+    SM_CXSMICON, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_SETICON,
+    WM_USER,
 };
 
 pub const WM_TRAYICON: u32 = WM_USER + 1;
@@ -18,6 +21,7 @@ pub const CMD_EXIT: u32 = 1003;
 
 static APP_ICO: &[u8] = include_bytes!("../../../assets/app.ico");
 static TRAY_ICO: &[u8] = include_bytes!("../../../assets/tray.ico");
+static NOTIFIED_TRAY: AtomicBool = AtomicBool::new(false);
 
 fn ensure_icon_file(name: &str, bytes: &[u8]) -> Option<PathBuf> {
     let dir = std::env::current_exe()
@@ -77,6 +81,7 @@ pub unsafe fn add_tray_icon(hwnd: HWND) {
     let sm_sz = GetSystemMetrics(SM_CXSMICON).max(16);
     let hicon = ensure_icon_file("tray.ico", TRAY_ICO)
         .and_then(|p| load_hicon_file(&p, sm_sz))
+        .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
         .unwrap_or_default();
 
     let mut nid = NOTIFYICONDATAW {
@@ -142,4 +147,21 @@ pub unsafe fn show_window(hwnd: HWND) {
 
 pub unsafe fn hide_window(hwnd: HWND) {
     let _ = ShowWindow(hwnd, SW_HIDE);
+    if !NOTIFIED_TRAY.swap(true, Ordering::Relaxed) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        let title: Vec<u16> = "HydraMux 已最小化到托盘".encode_utf16().collect();
+        let body: Vec<u16> = "点击系统托盘图标可恢复主界面，右键可退出。".encode_utf16().collect();
+        let tn = title.len().min(nid.szInfoTitle.len() - 1);
+        nid.szInfoTitle[..tn].copy_from_slice(&title[..tn]);
+        let bn = body.len().min(nid.szInfo.len() - 1);
+        nid.szInfo[..bn].copy_from_slice(&body[..bn]);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 }
