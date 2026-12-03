@@ -69,6 +69,10 @@ export default function App() {
   const [scripts, setScripts] = useState<ClashScripts>({ jsOverride: '', yamlSnippet: '' });
   const [copied, setCopied] = useState<'js' | 'yaml' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showNoCredModal, setShowNoCredModal] = useState(false);
+  const [showTosModal, setShowTosModal] = useState(
+    () => localStorage.getItem('hydramux_tos_accepted') !== '1'
+  );
 
   useEffect(() => {
     const poll = async () => {
@@ -112,7 +116,7 @@ export default function App() {
     }
   };
 
-  const handleStartFission = async () => {
+  const executeFission = async () => {
     if (!selectedAdapter) return;
     try {
       await postJSON('/api/accounts', accounts.filter((a) => a.username.trim() !== ''));
@@ -124,6 +128,16 @@ export default function App() {
     } catch (e) {
       setNotice(String(e));
     }
+  };
+
+  const handleStartFission = async () => {
+    if (!selectedAdapter) return;
+    const hasValidCred = accounts.some((a) => a.username.trim() !== '' && a.password.trim() !== '');
+    if (!hasValidCred) {
+      setShowNoCredModal(true);
+      return;
+    }
+    await executeFission();
   };
 
   const handleRollback = async () => {
@@ -202,6 +216,13 @@ export default function App() {
             <option value="clash">Clash 联动模式 (推荐)</option>
             <option value="standalone">独立接管系统代理</option>
           </select>
+
+          <button
+            onClick={() => setShowTosModal(true)}
+            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-300"
+          >
+            使用条款
+          </button>
 
           <button
             onClick={() => setShowClashModal(true)}
@@ -550,6 +571,67 @@ export default function App() {
               <pre className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono overflow-x-auto max-h-40">
                 {scripts.yamlSnippet}
               </pre>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5. 未填学号密码提醒弹窗 */}
+      {showNoCredModal && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-amber-500/40 rounded-2xl max-w-md w-full p-6 space-y-4">
+            <h3 className="text-sm font-semibold text-amber-300 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4" />
+              未填写校园网学号与密码
+            </h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              您尚未在右侧账号槽位池中填写学号和密码。若当前处于需要校园网网页认证（如深澜 SRun）的环境，新建的虚拟网卡将无法通过认证并会自动回滚。
+            </p>
+            <p className="text-xs text-slate-400">
+              如果您连接的是免认证普通路由器或实验室直通网络，可选择继续尝试。
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setShowNoCredModal(false)}
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium"
+              >
+                去填写账号密码
+              </button>
+              <button
+                onClick={() => {
+                  setShowNoCredModal(false);
+                  executeFission();
+                }}
+                className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-300"
+              >
+                无认证网络，继续尝试
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 6. 免责声明与使用条款弹窗 */}
+      {showTosModal && (
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-4">
+            <h3 className="text-base font-semibold">HydraMux 使用条款与免责声明</h3>
+            <div className="text-xs text-slate-300 space-y-2 leading-relaxed max-h-64 overflow-y-auto pr-1">
+              <p>1. 本软件仅用于计算机网络研究、多链路聚合测试与个人合法授权的带宽优化场景。</p>
+              <p>2. 使用虚拟网卡裂变与门户自动认证功能时，请严格遵守所在学校、单位或网络服务商的使用规范（AUP）及相关法律法规。</p>
+              <p>3. 请勿使用超出账号授权范围的并发设备数，因违反网络管理规定导致的账号封禁、限速或断网等后果由使用者自行承担。</p>
+              <p>4. 所有校园网凭据均通过 Windows DPAPI 在本地加密保存，本软件不向任何第三方服务器上传用户凭据或流量数据。</p>
+            </div>
+            <div className="flex justify-end pt-2">
+              <button
+                onClick={() => {
+                  localStorage.setItem('hydramux_tos_accepted', '1');
+                  setShowTosModal(false);
+                }}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium"
+              >
+                我已知晓并同意
+              </button>
             </div>
           </div>
         </div>

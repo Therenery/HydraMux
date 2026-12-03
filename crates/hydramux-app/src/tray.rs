@@ -1,17 +1,23 @@
 use std::path::PathBuf;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{GetLastError, SetLastError, HWND, LPARAM, POINT, WIN32_ERROR, WPARAM};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, LoadImageW, PostMessageW, PostQuitMessage, SendMessageW,
-    SetForegroundWindow, ShowWindow, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE,
-    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_SHOW, WM_SETICON, WM_USER,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetSystemMetrics, IsWindowVisible,
+    LoadIconW, LoadImageW, PostQuitMessage, SendMessageW, SetForegroundWindow, ShowWindow,
+    TrackPopupMenu, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE,
+    MF_SEPARATOR, MF_STRING, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WM_SETICON, WM_USER,
 };
 
-pub const WM_TRAY_SHOW: u32 = WM_USER + 10;
-pub const WM_TRAY_HIDE: u32 = WM_USER + 11;
-pub const WM_TRAY_EXIT: u32 = WM_USER + 12;
+pub const WM_TRAYICON: u32 = WM_USER + 1;
+pub const WM_INIT_TRAY: u32 = WM_USER + 2;
+pub const CMD_TOGGLE_VISIBILITY: u32 = 1001;
+pub const CMD_TOGGLE_MUX: u32 = 1002;
+pub const CMD_EXIT: u32 = 1003;
 
 static APP_ICO: &[u8] = include_bytes!("../../../assets/app.ico");
 static TRAY_ICO: &[u8] = include_bytes!("../../../assets/tray.ico");
@@ -70,70 +76,95 @@ pub unsafe fn apply_window_icon(hwnd: HWND) {
     }
 }
 
-pub fn create_tray(hwnd: HWND) -> Option<TrayIcon> {
-    let icon_path = ensure_icon_file("tray.ico", TRAY_ICO)?;
-    let icon = Icon::from_path(&icon_path, Some((32, 32))).ok()?;
+pub unsafe fn add_tray_icon(hwnd: HWND) {
+    let sm_sz = GetSystemMetrics(SM_CXSMICON).max(16);
+    let loaded = ensure_icon_file("tray.ico", TRAY_ICO).and_then(|p| load_hicon_file(&p, sm_sz));
+    let hicon = loaded
+        .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+        .unwrap_or_default();
 
-    let item_show = MenuItem::with_id("show", "显示 HydraMux 主界面", true, None);
-    let item_hide = MenuItem::with_id("hide", "隐藏到系统托盘", true, None);
-    let item_exit = MenuItem::with_id("exit", "退出 HydraMux", true, None);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+        uCallbackMessage: WM_TRAYICON,
+        hIcon: hicon,
+        ..Default::default()
+    };
+    nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
 
-    let menu = Menu::new();
-    let _ = menu.append(&item_show);
-    let _ = menu.append(&item_hide);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&item_exit);
+    let tip: Vec<u16> = "HydraMux - 多线网络聚合".encode_utf16().collect();
+    let n = tip.len().min(nid.szTip.len() - 1);
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
 
-    let hwnd_raw = hwnd.0 as isize;
-    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-        let h = HWND(hwnd_raw as *mut _);
-        match ev {
-            TrayIconEvent::Click {
-                button: MouseButton::Left,
-                ..
-            }
-            | TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            } => unsafe {
-                let _ = PostMessageW(h, WM_TRAY_SHOW, WPARAM(0), LPARAM(0));
-            },
-            _ => {}
-        }
-    }));
-
-    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-        let h = HWND(hwnd_raw as *mut _);
-        unsafe {
-            match ev.id().0.as_str() {
-                "show" => {
-                    let _ = PostMessageW(h, WM_TRAY_SHOW, WPARAM(0), LPARAM(0));
-                }
-                "hide" => {
-                    let _ = PostMessageW(h, WM_TRAY_HIDE, WPARAM(0), LPARAM(0));
-                }
-                "exit" => {
-                    let _ = PostMessageW(h, WM_TRAY_EXIT, WPARAM(0), LPARAM(0));
-                }
-                _ => {}
-            }
-        }
-    }));
-
-    let built_res = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("HydraMux - 多线网络聚合")
-        .with_icon(icon)
-        .build();
+    SetLastError(WIN32_ERROR(0));
+    let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+    let err = GetLastError();
+    if ok {
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    }
 
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("data"))) {
-        let msg = match &built_res {
-            Ok(_) => "ok".to_string(),
-            Err(e) => format!("err={e:?}"),
-        };
-        let _ = std::fs::write(dir.join("tray.log"), format!("tray-icon res={msg}\n"));
+        let _ = std::fs::write(
+            dir.join("tray.log"),
+            format!("cbSize={} hicon={:?} nim_add={ok} err={err:?}\n", nid.cbSize, hicon.0),
+        );
     }
-    built_res.ok()
+}
+
+pub unsafe fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+pub unsafe fn show_tray_menu(hwnd: HWND, mux_running: bool) -> Option<u32> {
+    let hmenu = CreatePopupMenu().ok()?;
+    let visible = IsWindowVisible(hwnd).as_bool();
+
+    let vis_label = if visible { "隐藏主窗口" } else { "显示 HydraMux 主界面" };
+    let mux_label = if mux_running { "停止多网卡聚合" } else { "启动多网卡聚合" };
+
+    let w_vis: Vec<u16> = vis_label.encode_utf16().chain(std::iter::once(0)).collect();
+    let w_mux: Vec<u16> = mux_label.encode_utf16().chain(std::iter::once(0)).collect();
+    let w_exit: Vec<u16> = "退出 HydraMux".encode_utf16().chain(std::iter::once(0)).collect();
+
+    let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_VISIBILITY as usize, PCWSTR(w_vis.as_ptr()));
+    let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_MUX as usize, PCWSTR(w_mux.as_ptr()));
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(hmenu, MF_STRING, CMD_EXIT as usize, PCWSTR(w_exit.as_ptr()));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        hmenu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(hmenu);
+    if cmd.as_bool() {
+        Some(cmd.0 as u32)
+    } else {
+        None
+    }
+}
+
+pub unsafe fn toggle_window_visibility(hwnd: HWND) {
+    if IsWindowVisible(hwnd).as_bool() {
+        hide_window(hwnd);
+    } else {
+        show_window(hwnd);
+    }
 }
 
 pub unsafe fn show_window(hwnd: HWND) {
@@ -145,6 +176,7 @@ pub unsafe fn hide_window(hwnd: HWND) {
     let _ = ShowWindow(hwnd, SW_HIDE);
 }
 
-pub unsafe fn quit_app() {
+pub unsafe fn quit_app(hwnd: HWND) {
+    remove_tray_icon(hwnd);
     PostQuitMessage(0);
 }

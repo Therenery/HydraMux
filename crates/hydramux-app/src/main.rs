@@ -34,18 +34,22 @@ use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
-    MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, CW_USEDEFAULT, MB_ICONERROR, MB_OK, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
-    WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, TranslateMessage, CW_USEDEFAULT, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    MB_YESNO, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 #[derive(RustEmbed)]
@@ -153,6 +157,62 @@ thread_local! {
     static WEBVIEW_CTRL: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
 }
 
+static TRAY_STATE: std::sync::OnceLock<(Arc<AppState>, Arc<tokio::runtime::Runtime>)> =
+    std::sync::OnceLock::new();
+
+fn is_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+fn prompt_admin_relaunch() -> bool {
+    let msg: Vec<u16> = "HydraMux 需要管理员权限以启用 Npcap 二层网卡裂变与多卡底层调度。\n\n是否立即以管理员身份重新启动？"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = "HydraMux 权限提示".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let res = MessageBoxW(
+            None,
+            PCWSTR(msg.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONINFORMATION,
+        );
+        if res == IDYES {
+            if let Ok(exe) = std::env::current_exe() {
+                let wexe: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+                let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(wexe.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOW,
+                );
+            }
+            return true;
+        }
+    }
+    false
+}
+
 fn show_error_box(hwnd: HWND, msg: &str) {
     let wmsg: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
     let wtitle: Vec<u16> = "HydraMux WebView2 错误".encode_utf16().chain(std::iter::once(0)).collect();
@@ -173,16 +233,48 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             LRESULT(0)
         }
-        tray::WM_TRAY_SHOW => {
-            tray::show_window(hwnd);
+        tray::WM_INIT_TRAY => {
+            tray::add_tray_icon(hwnd);
             LRESULT(0)
         }
-        tray::WM_TRAY_HIDE => {
-            tray::hide_window(hwnd);
-            LRESULT(0)
-        }
-        tray::WM_TRAY_EXIT => {
-            tray::quit_app();
+        tray::WM_TRAYICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                tray::show_window(hwnd);
+            } else if ev == WM_RBUTTONUP {
+                let is_running = TRAY_STATE
+                    .get()
+                    .map(|(st, _)| st.runtime.lock().unwrap().running_engine.is_some())
+                    .unwrap_or(false);
+                if let Some(cmd) = tray::show_tray_menu(hwnd, is_running) {
+                    match cmd {
+                        tray::CMD_TOGGLE_VISIBILITY => tray::toggle_window_visibility(hwnd),
+                        tray::CMD_TOGGLE_MUX => {
+                            if let Some((st, rt)) = TRAY_STATE.get() {
+                                let running = st.runtime.lock().unwrap().running_engine.is_some();
+                                if running {
+                                    let mut lock = st.runtime.lock().unwrap();
+                                    if let Some(re) = lock.running_engine.take() {
+                                        re.stop();
+                                    }
+                                    if lock.mode == "standalone" {
+                                        let _ = st.proxy_mgr.restore();
+                                    }
+                                } else {
+                                    let st_cl = Arc::clone(st);
+                                    rt.spawn(async move {
+                                        if let Ok(re) = st_cl.engine.start().await {
+                                            st_cl.runtime.lock().unwrap().running_engine = Some(re);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        tray::CMD_EXIT => tray::quit_app(hwnd),
+                        _ => {}
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -190,6 +282,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DESTROY => {
+            tray::remove_tray_icon(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -207,13 +300,18 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+    if !is_elevated() && prompt_admin_relaunch() {
+        return Ok(());
+    }
     let state = Arc::new(AppState::new());
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    let _ = TRAY_STATE.set((Arc::clone(&state), Arc::clone(&rt)));
 
     let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
     let srv_state = Arc::clone(&state);
+    let rt_bg = Arc::clone(&rt);
     std::thread::spawn(move || {
-        rt.block_on(async move {
+        rt_bg.block_on(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local port");
             let port = listener.local_addr().unwrap().port();
             let _ = port_tx.send(port);
@@ -271,8 +369,8 @@ fn main() -> anyhow::Result<()> {
             SWP_NOMOVE | SWP_NOZORDER,
         );
         tray::apply_window_icon(hwnd);
-        let _tray_guard = tray::create_tray(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = PostMessageW(hwnd, tray::WM_INIT_TRAY, WPARAM(0), LPARAM(0));
 
         let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
         let url_rc = Rc::new(url_wide);
