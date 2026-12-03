@@ -45,8 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
     MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
     TranslateMessage, CW_USEDEFAULT, MB_ICONERROR, MB_OK, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
-    WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 #[derive(RustEmbed)]
@@ -174,23 +173,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             LRESULT(0)
         }
-        tray::WM_TRAYICON => {
-            let ev = lparam.0 as u32;
-            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                tray::show_window(hwnd);
-            } else if ev == WM_RBUTTONUP {
-                if let Some(cmd) = tray::show_tray_menu(hwnd) {
-                    match cmd {
-                        tray::CMD_SHOW => tray::show_window(hwnd),
-                        tray::CMD_HIDE => tray::hide_window(hwnd),
-                        tray::CMD_EXIT => {
-                            tray::remove_tray_icon(hwnd);
-                            PostQuitMessage(0);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        tray::WM_TRAY_SHOW => {
+            tray::show_window(hwnd);
+            LRESULT(0)
+        }
+        tray::WM_TRAY_HIDE => {
+            tray::hide_window(hwnd);
+            LRESULT(0)
+        }
+        tray::WM_TRAY_EXIT => {
+            tray::quit_app();
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -198,7 +190,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DESTROY => {
-            tray::remove_tray_icon(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -280,7 +271,7 @@ fn main() -> anyhow::Result<()> {
             SWP_NOMOVE | SWP_NOZORDER,
         );
         tray::apply_window_icon(hwnd);
-        tray::add_tray_icon(hwnd);
+        let _tray_guard = tray::create_tray(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
