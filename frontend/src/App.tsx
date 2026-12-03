@@ -169,7 +169,7 @@ export default function App() {
           <img
             src="/logo.svg"
             alt="HydraMux"
-            className="w-10 h-10 rounded-xl border border-cyan-500/30 object-cover"
+            className="w-10 h-10 object-contain drop-shadow"
           />
           <div>
             <h1 className="text-lg font-semibold tracking-tight">HydraMux</h1>

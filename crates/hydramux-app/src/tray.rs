@@ -120,17 +120,20 @@ pub fn create_tray(hwnd: HWND) -> Option<TrayIcon> {
         }
     }));
 
-    let built = TrayIconBuilder::new()
+    let built_res = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("HydraMux - 多线网络聚合")
         .with_icon(icon)
-        .build()
-        .ok();
+        .build();
 
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("data"))) {
-        let _ = std::fs::write(dir.join("tray.log"), format!("tray-icon built={}\n", built.is_some()));
+        let msg = match &built_res {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("err={e:?}"),
+        };
+        let _ = std::fs::write(dir.join("tray.log"), format!("tray-icon res={msg}\n"));
     }
-    built
+    built_res.ok()
 }
 
 pub unsafe fn show_window(hwnd: HWND) {
