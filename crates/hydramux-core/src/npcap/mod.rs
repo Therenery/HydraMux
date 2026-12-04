@@ -176,6 +176,11 @@ impl NpcapManager {
                                     for (vmac, st) in &g.stacks_by_mac {
                                         let mut f = frame.clone();
                                         f[0..6].copy_from_slice(vmac);
+                                        if is_dhcp_reply && f.len() >= 76 && &f[70..76] == &hmac {
+                                            f[70..76].copy_from_slice(vmac);
+                                            f[40] = 0;
+                                            f[41] = 0;
+                                        }
                                         st.push_rx_frame(f);
                                     }
                                 }
@@ -236,11 +241,13 @@ impl NpcapManager {
                             if ethertype == 0x0806 && out.len() >= 42 {
                                 out[22..28].copy_from_slice(&hmac);
                             } else if ethertype == 0x0800 && out.len() >= 42 + 12 && out[23] == 17 {
-                                // UDP DHCP client (sport=68, dport=67): set BOOTP BROADCAST flag so AP delivers offer/ack
+                                // UDP DHCP client (sport=68, dport=67): set BOOTP BROADCAST flag + chaddr=host_mac
+                                // so AP/AC DHCP Snooping (eth.src == chaddr) passes while Option 61 Client-ID remains vmac.
                                 let sport = u16::from_be_bytes([out[34], out[35]]);
                                 let dport = u16::from_be_bytes([out[36], out[37]]);
-                                if sport == 68 && dport == 67 && out.len() >= 54 {
+                                if sport == 68 && dport == 67 && out.len() >= 76 {
                                     out[52] |= 0x80;
+                                    out[70..76].copy_from_slice(&hmac);
                                     out[40] = 0;
                                     out[41] = 0;
                                 }
