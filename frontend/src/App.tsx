@@ -96,6 +96,13 @@ export default function App() {
     [snap.nics]
   );
 
+  const effectiveAdapter = useMemo(() => {
+    if (fissionAdapters.length === 0) return '';
+    return fissionAdapters.some((n) => n.name === selectedAdapter)
+      ? selectedAdapter
+      : (fissionAdapters.find((n) => n.type === 'physical_ethernet') ?? fissionAdapters[0]).name;
+  }, [fissionAdapters, selectedAdapter]);
+
   useEffect(() => {
     fetch('/api/accounts')
       .then((r) => (r.ok ? r.json() : []))
@@ -156,7 +163,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!selectedAdapter && fissionAdapters.length > 0) {
+    if (fissionAdapters.length === 0) {
+      if (selectedAdapter !== '') setSelectedAdapter('');
+      return;
+    }
+    if (!fissionAdapters.some((n) => n.name === selectedAdapter)) {
       const phys = fissionAdapters.find((n) => n.type === 'physical_ethernet') ?? fissionAdapters[0];
       setSelectedAdapter(phys.name);
     }
@@ -220,13 +231,13 @@ export default function App() {
   };
 
   const executeFission = async () => {
-    if (!selectedAdapter || fissionBusy || snap.fissioning) return;
+    if (!effectiveAdapter || fissionBusy || snap.fissioning) return;
     setFissionBusy(true);
-    persistSettings();
+    persistSettings({ selectedAdapter: effectiveAdapter });
     try {
       await postJSON('/api/accounts', accounts.filter((a) => a.username.trim() !== ''));
       await postJSON('/api/hyperv/fission', {
-        adapterName: selectedAdapter,
+        adapterName: effectiveAdapter,
         count: fissionCount,
         allowUnlock
       });
@@ -238,7 +249,7 @@ export default function App() {
   };
 
   const handleStartFission = async () => {
-    if (!selectedAdapter || fissionBusy || snap.fissioning) return;
+    if (!effectiveAdapter || fissionBusy || snap.fissioning) return;
     const hasValidCred = accounts.some((a) => a.username.trim() !== '' && a.password.trim() !== '');
     if (!hasValidCred) {
       setShowNoCredModal(true);
@@ -509,12 +520,22 @@ export default function App() {
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs text-[#9e9e9e] mb-1.5">
-                    目标物理网卡（有线直通 / Wi-Fi Proxy-MAC）
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs text-[#9e9e9e]">
+                      目标物理网卡（有线直通 / Wi-Fi Proxy-MAC）
+                    </label>
+                    <button
+                      onClick={handleRefreshNics}
+                      disabled={refreshingNics || isFissionRunning}
+                      className="text-[11px] text-[#60cdff] hover:text-[#99e0ff] disabled:opacity-40 inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${refreshingNics ? 'animate-spin' : ''}`} />
+                      刷新网卡
+                    </button>
+                  </div>
                   {fissionAdapters.length > 0 ? (
                     <select
-                      value={selectedAdapter}
+                      value={effectiveAdapter}
                       disabled={isFissionRunning}
                       onChange={(e) => {
                         setSelectedAdapter(e.target.value);

@@ -709,17 +709,33 @@ async fn route_request(
 
                 st.runtime.lock().unwrap().fission_logs.clear();
                 if NpcapManager::is_available() {
-                    let matched = discover_ipv4_nics()
-                        .into_iter()
-                        .find(|n| n.name == req.adapter_name || n.alias == req.adapter_name);
+                    for s in st.engine.pool.snapshot_stats() {
+                        if s.if_index >= hydramux_core::npcap::NPCAP_VIRTUAL_IF_BASE {
+                            st.engine.pool.remove(s.if_index);
+                        }
+                    }
+                    let matched = discover_ipv4_nics().into_iter().find(|n| {
+                        n.name == req.adapter_name
+                            || n.alias == req.adapter_name
+                            || n.guid.as_deref() == Some(req.adapter_name.as_str())
+                    });
+                    let Some(matched) = matched else {
+                        return (
+                            "400 Bad Request",
+                            "text/plain; charset=utf-8".into(),
+                            format!(
+                                "未找到已连接的物理网卡「{}」，请先点击「刷新网卡」后重新选择",
+                                req.adapter_name
+                            )
+                            .into_bytes(),
+                        );
+                    };
                     let target_key = matched
-                        .as_ref()
-                        .and_then(|n| n.guid.clone())
+                        .guid
+                        .clone()
                         .unwrap_or_else(|| req.adapter_name.clone());
-                    let is_wifi = matched
-                        .as_ref()
-                        .is_some_and(|n| n.nic_type == hydramux_core::domain::NICType::Wifi);
-                    let host_mac = matched.as_ref().map(|n| n.mac.clone());
+                    let is_wifi = matched.nic_type == hydramux_core::domain::NICType::Wifi;
+                    let host_mac = Some(matched.mac.clone());
 
                     let res = st
                         .npcap
