@@ -206,9 +206,19 @@ async fn run_npcap_test(nics: &[hydramux_core::domain::NICInfo], adapter_arg: &s
     let accounts = AccountPool::new();
 
     let created = npcap
-        .fission_progressive(&target_key, 1, false, &dialer, &auth, &accounts, |ev| {
-            println!("  [step {} | {} | {}] {}", ev.step, ev.vnic, ev.mac, ev.message);
-        })
+        .fission_progressive(
+            &target_key,
+            Some(&wired.mac),
+            false,
+            1,
+            false,
+            &dialer,
+            &auth,
+            &accounts,
+            |ev| {
+                println!("  [step {} | {} | {}] {}", ev.step, ev.vnic, ev.mac, ev.message);
+            },
+        )
         .await?;
 
     if let Some(vnic) = created.first() {

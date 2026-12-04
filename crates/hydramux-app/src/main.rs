@@ -672,16 +672,24 @@ async fn route_request(
 
                 st.runtime.lock().unwrap().fission_logs.clear();
                 if NpcapManager::is_available() {
-                    let target_key = discover_ipv4_nics()
+                    let matched = discover_ipv4_nics()
                         .into_iter()
-                        .find(|n| n.name == req.adapter_name || n.alias == req.adapter_name)
-                        .and_then(|n| n.guid)
+                        .find(|n| n.name == req.adapter_name || n.alias == req.adapter_name);
+                    let target_key = matched
+                        .as_ref()
+                        .and_then(|n| n.guid.clone())
                         .unwrap_or_else(|| req.adapter_name.clone());
+                    let is_wifi = matched
+                        .as_ref()
+                        .is_some_and(|n| n.nic_type == hydramux_core::domain::NICType::Wifi);
+                    let host_mac = matched.as_ref().map(|n| n.mac.clone());
 
                     let res = st
                         .npcap
                         .fission_progressive(
                             &target_key,
+                            host_mac.as_deref(),
+                            is_wifi,
                             req.count,
                             req.allow_unlock,
                             st.engine.dialer.as_ref(),

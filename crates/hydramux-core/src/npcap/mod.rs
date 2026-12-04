@@ -86,6 +86,8 @@ impl NpcapManager {
     pub async fn fission_progressive<F>(
         self: &Arc<Self>,
         adapter_guid_or_desc: &str,
+        host_mac_str: Option<&str>,
+        wifi_proxy_mode: bool,
         count: usize,
         allow_unlock: bool,
         dialer: &dyn OutboundDialer,
@@ -119,13 +121,19 @@ impl NpcapManager {
             g.running = Arc::clone(&running);
         }
 
+        let host_mac = if wifi_proxy_mode {
+            Some(parse_mac_colon(host_mac_str.unwrap_or(""))?)
+        } else {
+            None
+        };
+
         // Start Layer-2 RX demultiplexer thread
         let mgr_rx = Arc::clone(self);
         let pcap_rx = Arc::clone(&pcap);
         let run_rx = Arc::clone(&running);
         std::thread::spawn(move || {
             while run_rx.load(Ordering::Relaxed) {
-                if let Some(frame) = pcap_rx.next_frame() {
+                if let Some(mut frame) = pcap_rx.next_frame() {
                     if frame.len() < 14 {
                         continue;
                     }
@@ -134,7 +142,39 @@ impl NpcapManager {
                     let is_bcast = dst_mac == [0xFF; 6] || (dst_mac[0] & 0x01) == 1;
 
                     let g = mgr_rx.inner.read().unwrap();
-                    if is_bcast {
+                    if let Some(hmac) = host_mac {
+                        if dst_mac == hmac || is_bcast {
+                            let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+                            if ethertype == 0x0800 && frame.len() >= 34 {
+                                let dst_ip = Ipv4Addr::new(frame[30], frame[31], frame[32], frame[33]);
+                                let mut matched_ip = false;
+                                for (vmac, st) in &g.stacks_by_mac {
+                                    if st.assigned_ip() == Some(dst_ip) {
+                                        let mut f = frame.clone();
+                                        f[0..6].copy_from_slice(vmac);
+                                        st.push_rx_frame(f);
+                                        matched_ip = true;
+                                        break;
+                                    }
+                                }
+                                if !matched_ip && (is_bcast || dst_ip == Ipv4Addr::BROADCAST) {
+                                    for st in g.stacks_by_if.values() {
+                                        st.push_rx_frame(frame.clone());
+                                    }
+                                }
+                            } else if ethertype == 0x0806 && frame.len() >= 42 {
+                                let tpa = Ipv4Addr::new(frame[38], frame[39], frame[40], frame[41]);
+                                for (vmac, st) in &g.stacks_by_mac {
+                                    if st.assigned_ip() == Some(tpa) {
+                                        frame[0..6].copy_from_slice(vmac);
+                                        frame[32..38].copy_from_slice(vmac);
+                                        st.push_rx_frame(frame);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if is_bcast {
                         for st in g.stacks_by_if.values() {
                             st.push_rx_frame(frame.clone());
                         }
@@ -166,12 +206,41 @@ impl NpcapManager {
             });
 
             let pcap_tx = Arc::clone(&pcap);
-            let stack = VirtualStack::start(mac_bytes, Arc::new(move |frame| pcap_tx.send_frame(frame)));
+            let stack = VirtualStack::start(
+                mac_bytes,
+                Arc::new(move |frame| {
+                    if let Some(hmac) = host_mac {
+                        let mut out = frame.to_vec();
+                        if out.len() >= 14 {
+                            out[6..12].copy_from_slice(&hmac);
+                            let ethertype = u16::from_be_bytes([out[12], out[13]]);
+                            if ethertype == 0x0806 && out.len() >= 42 {
+                                out[22..28].copy_from_slice(&hmac);
+                            } else if ethertype == 0x0800 && out.len() >= 42 + 12 && out[23] == 17 {
+                                // UDP DHCP client (sport=68, dport=67): set BOOTP BROADCAST flag so AP delivers offer/ack
+                                let sport = u16::from_be_bytes([out[34], out[35]]);
+                                let dport = u16::from_be_bytes([out[36], out[37]]);
+                                if sport == 68 && dport == 67 && out.len() >= 54 {
+                                    out[52] |= 0x80;
+                                    out[40] = 0;
+                                    out[41] = 0;
+                                }
+                            }
+                        }
+                        return pcap_tx.send_frame(&out);
+                    }
+                    pcap_tx.send_frame(frame)
+                }),
+            );
             let active_macs: Vec<[u8; 6]> = {
                 let mut g = self.inner.write().unwrap();
                 g.stacks_by_if.insert(if_index, stack.clone());
                 g.stacks_by_mac.insert(mac_bytes, stack.clone());
-                g.stacks_by_mac.keys().copied().collect()
+                if let Some(hmac) = host_mac {
+                    vec![hmac]
+                } else {
+                    g.stacks_by_mac.keys().copied().collect()
+                }
             };
             // Dynamically update BPF filter so only traffic for our virtual MACs + broadcast reaches userspace.
             let _ = pcap.set_bpf_filter(&active_macs);
@@ -291,6 +360,11 @@ fn parse_mac_hex(mac12: &str) -> Result<[u8; 6]> {
     let mut out = [0u8; 6];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+fn parse_mac_colon(mac: &str) -> Result<[u8; 6]> {
+    let clean: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    parse_mac_hex(&clean)
 }
 
 #[cfg(test)]

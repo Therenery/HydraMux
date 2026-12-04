@@ -87,8 +87,11 @@ export default function App() {
   const [copied, setCopied] = useState<'js' | 'yaml' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const wiredAdapters = useMemo(
-    () => snap.nics.filter((n) => n.type === 'physical_ethernet' && n.enabled !== false),
+  const fissionAdapters = useMemo(
+    () =>
+      snap.nics.filter(
+        (n) => (n.type === 'physical_ethernet' || n.type === 'wifi') && n.enabled !== false
+      ),
     [snap.nics]
   );
 
@@ -158,10 +161,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!selectedAdapter && wiredAdapters.length > 0) {
-      setSelectedAdapter(wiredAdapters[0].name);
+    if (!selectedAdapter && fissionAdapters.length > 0) {
+      const phys = fissionAdapters.find((n) => n.type === 'physical_ethernet') ?? fissionAdapters[0];
+      setSelectedAdapter(phys.name);
     }
-  }, [wiredAdapters, selectedAdapter]);
+  }, [fissionAdapters, selectedAdapter]);
 
   const toggleMux = async () => {
     try {
@@ -494,8 +498,8 @@ export default function App() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs text-[#9e9e9e] mb-1.5">目标有线以太网口</label>
-                {wiredAdapters.length > 0 ? (
+                <label className="block text-xs text-[#9e9e9e] mb-1.5">目标物理网卡（有线直通 / Wi-Fi Proxy-MAC）</label>
+                {fissionAdapters.length > 0 ? (
                   <select
                     value={selectedAdapter}
                     disabled={isFissionRunning}
@@ -505,15 +509,15 @@ export default function App() {
                     }}
                     className="w-full bg-[#2b2b2b] border border-white/[0.08] rounded-md px-3 py-2 text-xs outline-none"
                   >
-                    {wiredAdapters.map((n) => (
+                    {fissionAdapters.map((n) => (
                       <option key={n.ifIndex} value={n.name}>
-                        {n.alias} ({n.ipv4})
+                        {n.alias} ({n.ipv4}) {n.type === 'wifi' ? '[Wi-Fi Proxy-MAC]' : '[有线直通]'}
                       </option>
                     ))}
                   </select>
                 ) : (
                   <div className="bg-[#2b220d]/60 border border-[#fce100]/25 rounded-md px-3 py-2 text-xs text-[#f0d878]">
-                    未检测到有线以太网口。无线 Wi-Fi 无法二层虚拟裂变，可直接在上表勾选 WLAN / USB 参与多卡聚合。
+                    未检测到可用的有线或无线物理网卡。
                   </div>
                 )}
               </div>
@@ -553,7 +557,7 @@ export default function App() {
             <div className="flex items-center gap-2.5">
               <button
                 onClick={handleStartFission}
-                disabled={isFissionRunning || wiredAdapters.length === 0}
+                disabled={isFissionRunning || fissionAdapters.length === 0}
                 className="px-4 py-2 rounded-md bg-[#0078d4] hover:bg-[#1084d9] disabled:bg-[#2b2b2b] disabled:text-[#787878] disabled:cursor-not-allowed text-xs font-medium flex items-center gap-1.5 transition"
               >
                 {isFissionRunning && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -804,9 +808,9 @@ export default function App() {
                 </ul>
               </div>
               <div>
-                <p className="font-semibold text-white mb-1">3. 为什么无线网（WLAN）不能虚拟裂变？</p>
+                <p className="font-semibold text-white mb-1">3. 无线网（WLAN）裂变原理与限制</p>
                 <p className="text-[#b0b0b0]">
-                  Wi-Fi 协议在路由器侧严格绑定关联设备的 MAC 地址，无法从软件层伪造多个 MAC 获取独立 IP；不过 WLAN 与手机 USB 共享可以直接在上方表格勾选参与多卡带宽聚合。
+                  选择 WLAN 时，HydraMux 会启用与 VMware 桥接相同的「Proxy-MAC 模式」（外层帧保持物理 Wi-Fi MAC、DHCP 请求携带独立 Client-ID 申请新 IP 并按 IP 分发回包）。若校园网无线支持同 MAC 分配多 IP 即可正常裂变认证；若学校 AP 严格限制单 MAC 单 IP，则需使用有线网口裂变或直接叠加 WLAN + 手机 USB。
                 </p>
               </div>
             </div>
