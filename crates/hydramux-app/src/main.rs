@@ -111,7 +111,10 @@ struct RuntimeState {
     mode: String,
     prev_rx: HashMap<u32, u64>,
     prev_tx: HashMap<u32, u64>,
+    last_rx_bps: u64,
+    last_tx_bps: u64,
     last_sample: Instant,
+    last_nic_sync: Instant,
     last_conflict_check: Instant,
     cached_conflicts: ConflictReport,
     fission_logs: Vec<FissionStepEvent>,
@@ -167,7 +170,10 @@ impl AppState {
                 mode: saved_mode,
                 prev_rx: HashMap::new(),
                 prev_tx: HashMap::new(),
+                last_rx_bps: 0,
+                last_tx_bps: 0,
                 last_sample: Instant::now(),
+                last_nic_sync: Instant::now(),
                 last_conflict_check: Instant::now() - std::time::Duration::from_secs(30),
                 cached_conflicts: ConflictReport::default(),
                 fission_logs: Vec::new(),
@@ -265,14 +271,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 tray::show_window(hwnd);
             } else if ev == WM_RBUTTONUP {
-                let is_running = TRAY_STATE
-                    .get()
-                    .map(|(st, _)| st.runtime.lock().unwrap().running_engine.is_some())
-                    .unwrap_or(false);
-                if let Some(cmd) = tray::show_tray_menu(hwnd, is_running) {
-                    match cmd {
-                        tray::CMD_TOGGLE_VISIBILITY => tray::toggle_window_visibility(hwnd),
-                        tray::CMD_TOGGLE_MUX => {
+                let menu_state = if let Some((st, _)) = TRAY_STATE.get() {
+                    let rt_lock = st.runtime.lock().unwrap();
+                    let stats = st.engine.pool.snapshot_stats();
+                    let mut nics = Vec::new();
+                    for s in stats {
+                        if let Some(info) = st.engine.pool.get(s.if_index) {
+                            nics.push((info.if_index, info.alias, info.ipv4, info.enabled));
+                        }
+                    }
+                    tray::TrayMenuState {
+                        running: rt_lock.running_engine.is_some(),
+                        rx_bps: rt_lock.last_rx_bps,
+                        tx_bps: rt_lock.last_tx_bps,
+                        nics,
+                    }
+                } else {
+                    tray::TrayMenuState {
+                        running: false,
+                        rx_bps: 0,
+                        tx_bps: 0,
+                        nics: Vec::new(),
+                    }
+                };
+                if let Some(action) = tray::show_tray_menu(hwnd, &menu_state) {
+                    match action {
+                        tray::TrayAction::ToggleVisibility => tray::toggle_window_visibility(hwnd),
+                        tray::TrayAction::ToggleMux => {
                             if let Some((st, rt)) = TRAY_STATE.get() {
                                 let running = st.runtime.lock().unwrap().running_engine.is_some();
                                 if running {
@@ -293,8 +318,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                 }
                             }
                         }
-                        tray::CMD_EXIT => tray::quit_app(hwnd),
-                        _ => {}
+                        tray::TrayAction::ToggleNic(if_idx) => {
+                            if let Some((st, _)) = TRAY_STATE.get() {
+                                if let Some(mut nic) = st.engine.pool.get(if_idx) {
+                                    nic.enabled = !nic.enabled;
+                                    st.engine.pool.upsert(nic);
+                                }
+                            }
+                        }
+                        tray::TrayAction::Exit => tray::quit_app(hwnd),
                     }
                 }
             }
@@ -574,6 +606,11 @@ async fn route_request(
             let snap = build_telemetry(st);
             json_ok(&snap)
         }
+        ("POST", "/api/nics/refresh") => {
+            sync_physical_nics(st);
+            let snap = build_telemetry(st);
+            json_ok(&snap)
+        }
         ("POST", "/api/mux/start") => {
             let req: StartMuxReq = serde_json::from_slice(body).unwrap_or(StartMuxReq { mode: None });
             let mode = req.mode.unwrap_or_else(|| "clash".into());
@@ -834,7 +871,39 @@ fn json_ok<T: Serialize>(val: &T) -> (&'static str, String, Vec<u8>) {
     )
 }
 
+fn sync_physical_nics(st: &AppState) {
+    let fresh = discover_ipv4_nics();
+    let mut fresh_ids = std::collections::HashSet::new();
+    for mut nic in fresh {
+        fresh_ids.insert(nic.if_index);
+        if let Some(existing) = st.engine.pool.get(nic.if_index) {
+            nic.enabled = existing.enabled;
+            nic.weight = existing.weight;
+            nic.auth_state = existing.auth_state;
+        }
+        st.engine.pool.upsert(nic);
+    }
+    for s in st.engine.pool.snapshot_stats() {
+        if s.if_index < hydramux_core::npcap::NPCAP_VIRTUAL_IF_BASE && !fresh_ids.contains(&s.if_index) {
+            st.engine.pool.remove(s.if_index);
+        }
+    }
+}
+
 fn build_telemetry(st: &AppState) -> TelemetrySnapshot {
+    let should_sync = {
+        let mut rt = st.runtime.lock().unwrap();
+        if rt.last_nic_sync.elapsed().as_secs() >= 3 {
+            rt.last_nic_sync = Instant::now();
+            true
+        } else {
+            false
+        }
+    };
+    if should_sync {
+        sync_physical_nics(st);
+    }
+
     let stats = st.engine.pool.snapshot_stats();
     let mut rt = st.runtime.lock().unwrap();
     let dt = rt.last_sample.elapsed().as_secs_f64().max(0.2);
@@ -867,6 +936,9 @@ fn build_telemetry(st: &AppState) -> TelemetrySnapshot {
             });
         }
     }
+
+    rt.last_rx_bps = total_rx;
+    rt.last_tx_bps = total_tx;
 
     if rt.last_conflict_check.elapsed().as_secs() >= 10 {
         rt.cached_conflicts = detect_conflicts();

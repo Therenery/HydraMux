@@ -60,7 +60,10 @@ pub struct WpcapLib {
 #[cfg(windows)]
 impl WpcapLib {
     pub fn load() -> Result<Self> {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
 
         let dll_path = r"C:\Windows\System32\Npcap\wpcap.dll";
         let sys_path = r"C:\Windows\System32\drivers\npcap.sys";
@@ -71,9 +74,16 @@ impl WpcapLib {
         }
 
         let path: Vec<u16> = dll_path.encode_utf16().chain(std::iter::once(0)).collect();
-        let h = unsafe { LoadLibraryW(path.as_ptr()) };
+        let h = unsafe {
+            LoadLibraryExW(
+                path.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if h.is_null() {
-            return Err(anyhow!("加载 wpcap.dll 失败，请确认 Npcap 已正确安装"));
+            let err = std::io::Error::last_os_error();
+            return Err(anyhow!("加载 wpcap.dll 失败: {err}"));
         }
 
         unsafe {

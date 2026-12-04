@@ -147,19 +147,27 @@ impl NpcapManager {
                             let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
                             if ethertype == 0x0800 && frame.len() >= 34 {
                                 let dst_ip = Ipv4Addr::new(frame[30], frame[31], frame[32], frame[33]);
+                                let is_dhcp_reply = frame.len() >= 42
+                                    && frame[23] == 17
+                                    && u16::from_be_bytes([frame[34], frame[35]]) == 67
+                                    && u16::from_be_bytes([frame[36], frame[37]]) == 68;
                                 let mut matched_ip = false;
-                                for (vmac, st) in &g.stacks_by_mac {
-                                    if st.assigned_ip() == Some(dst_ip) {
+                                if !is_dhcp_reply {
+                                    for (vmac, st) in &g.stacks_by_mac {
+                                        if st.assigned_ip() == Some(dst_ip) {
+                                            let mut f = frame.clone();
+                                            f[0..6].copy_from_slice(vmac);
+                                            st.push_rx_frame(f);
+                                            matched_ip = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if is_dhcp_reply || (!matched_ip && (is_bcast || dst_ip == Ipv4Addr::BROADCAST)) {
+                                    for (vmac, st) in &g.stacks_by_mac {
                                         let mut f = frame.clone();
                                         f[0..6].copy_from_slice(vmac);
                                         st.push_rx_frame(f);
-                                        matched_ip = true;
-                                        break;
-                                    }
-                                }
-                                if !matched_ip && (is_bcast || dst_ip == Ipv4Addr::BROADCAST) {
-                                    for st in g.stacks_by_if.values() {
-                                        st.push_rx_frame(frame.clone());
                                     }
                                 }
                             } else if ethertype == 0x0806 && frame.len() >= 42 {

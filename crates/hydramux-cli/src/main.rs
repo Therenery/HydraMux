@@ -175,11 +175,7 @@ async fn run_bench(socks_addr: std::net::SocketAddr, target: &str, conc: usize, 
 }
 
 async fn run_npcap_test(nics: &[hydramux_core::domain::NICInfo], adapter_arg: &str) -> Result<()> {
-    if !NpcapManager::is_available() {
-        anyhow::bail!(
-            "未检测到 Npcap 驱动（wpcap.dll 或 npcap.sys 缺失）。请先前往 https://npcap.com 安装后重试（无需重启）。"
-        );
-    }
+    hydramux_core::npcap::ffi::WpcapLib::load()?;
 
     let wired = nics
         .iter()
