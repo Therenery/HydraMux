@@ -409,6 +409,178 @@ fn fmt_mac_bytes(m: &[u8]) -> String {
     m.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 
+fn build_raw_dhcp_discover(host_mac: [u8; 6], xid: u32, opt61_mac: [u8; 6]) -> Vec<u8> {
+    let mut opts = vec![
+        0x63, 0x82, 0x53, 0x63, // Magic cookie
+        53, 1, 1,               // DHCPDISCOVER
+        61, 7, 1, opt61_mac[0], opt61_mac[1], opt61_mac[2], opt61_mac[3], opt61_mac[4], opt61_mac[5],
+        55, 4, 1, 3, 6, 15,     // Parameter Request List
+        255,                    // End
+    ];
+    while opts.len() < 64 {
+        opts.push(0);
+    }
+    let bootp_total = 236 + opts.len();
+    let udp_len = (8 + bootp_total) as u16;
+    let ip_len = 20 + udp_len;
+    let mut frame = vec![0u8; 14 + ip_len as usize];
+
+    // Ethernet
+    frame[0..6].copy_from_slice(&[0xFF; 6]);
+    frame[6..12].copy_from_slice(&host_mac);
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+    // IPv4
+    frame[14] = 0x45;
+    frame[16..18].copy_from_slice(&ip_len.to_be_bytes());
+    frame[22] = 64;
+    frame[23] = 17;
+    frame[30..34].copy_from_slice(&[255, 255, 255, 255]);
+    let ip_csum = compute_ipv4_checksum(&frame[14..34]);
+    frame[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+
+    // UDP (checksum explicitly 0x0000 per RFC 768)
+    frame[34..36].copy_from_slice(&68u16.to_be_bytes());
+    frame[36..38].copy_from_slice(&67u16.to_be_bytes());
+    frame[38..40].copy_from_slice(&udp_len.to_be_bytes());
+    frame[40] = 0;
+    frame[41] = 0;
+
+    // BOOTP (flags = 0x0000 unicast, chaddr = host_mac)
+    frame[42] = 1; // BOOTREQUEST
+    frame[43] = 1; // Ethernet
+    frame[44] = 6;
+    frame[46..50].copy_from_slice(&xid.to_be_bytes());
+    frame[52..54].copy_from_slice(&0x0000u16.to_be_bytes());
+    frame[70..76].copy_from_slice(&host_mac);
+    frame[42 + 236..42 + 236 + opts.len()].copy_from_slice(&opts);
+    frame
+}
+
+fn parse_dhcp_offer_info(frame: &[u8]) -> Option<(u32, Ipv4Addr, Option<u8>, String)> {
+    if frame.len() < 42 || u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
+        return None;
+    }
+    let ihl = ((frame[14] & 0x0f) as usize) * 4;
+    let udp_off = 14 + ihl;
+    let bootp_off = udp_off + 8;
+    if ihl < 20 || frame.len() < bootp_off + 240 || frame[23] != 17 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([frame[udp_off], frame[udp_off + 1]]);
+    let dport = u16::from_be_bytes([frame[udp_off + 2], frame[udp_off + 3]]);
+    if sport != 67 || dport != 68 || frame[bootp_off] != 2 {
+        return None;
+    }
+    let xid = u32::from_be_bytes([
+        frame[bootp_off + 4],
+        frame[bootp_off + 5],
+        frame[bootp_off + 6],
+        frame[bootp_off + 7],
+    ]);
+    let yiaddr = Ipv4Addr::new(
+        frame[bootp_off + 16],
+        frame[bootp_off + 17],
+        frame[bootp_off + 18],
+        frame[bootp_off + 19],
+    );
+    let mut msg_type = None;
+    let opts_start = bootp_off + 240;
+    if frame[opts_start - 4..opts_start] == [0x63, 0x82, 0x53, 0x63] {
+        let mut pos = opts_start;
+        while pos < frame.len() {
+            let code = frame[pos];
+            if code == 0 {
+                pos += 1;
+                continue;
+            }
+            if code == 255 {
+                break;
+            }
+            if pos + 1 >= frame.len() {
+                break;
+            }
+            let len = frame[pos + 1] as usize;
+            if code == 53 && len >= 1 && pos + 2 < frame.len() {
+                msg_type = Some(frame[pos + 2]);
+            }
+            pos += 2 + len;
+        }
+    }
+    Some((xid, yiaddr, msg_type, fmt_mac_bytes(&frame[0..6])))
+}
+
+pub fn run_wifi_dhcp_diag(adapter_guid_or_desc: &str, host_mac_str: &str, host_ip: &str) -> Result<()> {
+    let devs = ffi::list_npcap_devices()?;
+    let matched = devs
+        .into_iter()
+        .find(|(name, desc)| name.contains(adapter_guid_or_desc) || desc.contains(adapter_guid_or_desc))
+        .ok_or_else(|| anyhow!("未在 Npcap 设备列表中找到适配器 {adapter_guid_or_desc:?}"))?;
+
+    let host_mac = parse_mac_colon(host_mac_str)?;
+    let pcap = PcapHandle::open_with_promisc(&matched.0, false)?;
+    pcap.set_bpf_filter_expr("udp port 67 or udp port 68")?;
+
+    println!("=== Wi-Fi DHCP A/B Control Diagnostic ===");
+    println!("Adapter : {} ({})", matched.1, matched.0);
+    println!("Host MAC: {} | Host IP: {}", fmt_mac_bytes(&host_mac), host_ip);
+    println!("BPF     : udp port 67 or udp port 68");
+
+    let vmac_hex = generate_spoofed_mac();
+    let vmac = parse_mac_hex(&vmac_hex)?;
+    let stages: [(&str, [u8; 6], u32); 2] = [
+        ("Stage A (Host Clone: flags=0x0000, udp.csum=0x0000, chaddr=HostMAC, opt61=HostMAC)", host_mac, 0x4859_4401),
+        ("Stage B (Option 61 Fission: flags=0x0000, udp.csum=0x0000, chaddr=HostMAC, opt61=RandomVMAC)", vmac, 0x4859_4402),
+    ];
+
+    for (label, opt61_mac, xid) in stages {
+        println!("\n--- {label} ---");
+        println!("  opt61 MAC = {}, xid = 0x{xid:08X}", fmt_mac_bytes(&opt61_mac));
+        let frame = build_raw_dhcp_discover(host_mac, xid, opt61_mac);
+        let start = std::time::Instant::now();
+        let mut next_tx = Duration::ZERO;
+        let mut tx_cnt = 0usize;
+        let mut rx_udp_dhcp = 0usize;
+        let mut matched_offer: Option<(Ipv4Addr, Option<u8>, String)> = None;
+
+        while start.elapsed() < Duration::from_secs(6) {
+            if start.elapsed() >= next_tx && tx_cnt < 2 {
+                pcap.send_frame(&frame)?;
+                tx_cnt += 1;
+                next_tx += Duration::from_secs(2);
+            }
+            if let Some(pkt) = pcap.next_frame() {
+                rx_udp_dhcp += 1;
+                if let Some((rx_xid, yiaddr, msg_type, eth_dst)) = parse_dhcp_offer_info(&pkt) {
+                    println!(
+                        "  [RX BOOTREPLY] xid=0x{rx_xid:08X} msg_type={msg_type:?} yiaddr={yiaddr} eth.dst={eth_dst}"
+                    );
+                    if rx_xid == xid {
+                        matched_offer = Some((yiaddr, msg_type, eth_dst));
+                        break;
+                    }
+                }
+            }
+        }
+
+        match matched_offer {
+            Some((yiaddr, msg_type, eth_dst)) => {
+                let distinct = yiaddr.to_string() != host_ip;
+                println!(
+                    "  RESULT: RECEIVED (msg_type={msg_type:?}, yiaddr={yiaddr}, eth.dst={eth_dst}, distinct_from_host={distinct}, tx={tx_cnt}, rx_dhcp_pkts={rx_udp_dhcp})"
+                );
+            }
+            None => {
+                println!(
+                    "  RESULT: NO MATCHING DHCPOFFER (tx={tx_cnt}, rx_dhcp_pkts={rx_udp_dhcp})"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn compute_ipv4_checksum(ip_hdr: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for (idx, chunk) in ip_hdr.chunks(2).enumerate() {

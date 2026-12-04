@@ -28,6 +28,9 @@ struct Args {
     /// Run minimal Npcap + smoltcp verification (1 random virtual MAC -> DHCP -> HTTP probe)
     #[arg(long)]
     npcap_test: bool,
+    /// Run Wi-Fi DHCP A/B control diagnostic (Stage A: host clone, Stage B: Option 61 fission)
+    #[arg(long)]
+    wifi_dhcp_diag: bool,
     /// Optional wired Ethernet adapter name/GUID for --npcap-test
     #[arg(long, default_value = "")]
     adapter: String,
@@ -77,6 +80,9 @@ async fn main() -> Result<()> {
     }
     if args.npcap_test {
         return run_npcap_test(&nics, &args.adapter).await;
+    }
+    if args.wifi_dhcp_diag {
+        return run_wifi_dhcp_diag(&nics, &args.adapter);
     }
     if nics.is_empty() {
         anyhow::bail!("no eligible IPv4 network interfaces found");
@@ -226,4 +232,20 @@ async fn run_npcap_test(nics: &[hydramux_core::domain::NICInfo], adapter_arg: &s
     }
     npcap.rollback_all();
     Ok(())
+}
+
+fn run_wifi_dhcp_diag(nics: &[hydramux_core::domain::NICInfo], adapter_arg: &str) -> Result<()> {
+    hydramux_core::npcap::ffi::WpcapLib::load()?;
+    let wifi = nics
+        .iter()
+        .find(|n| {
+            n.nic_type == NICType::Wifi
+                && (adapter_arg.is_empty()
+                    || n.alias.contains(adapter_arg)
+                    || n.name.contains(adapter_arg))
+        })
+        .ok_or_else(|| anyhow::anyhow!("未找到可用的 Wi-Fi 无线网卡"))?;
+
+    let target_key = wifi.guid.clone().unwrap_or_else(|| wifi.name.clone());
+    hydramux_core::npcap::run_wifi_dhcp_diag(&target_key, &wifi.mac, &wifi.ipv4)
 }

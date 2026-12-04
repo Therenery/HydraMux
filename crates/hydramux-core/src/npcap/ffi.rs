@@ -208,6 +208,10 @@ impl PcapHandle {
     /// Compiles and applies a dynamic BPF filter for the active virtual MAC list + broadcast.
     pub fn set_bpf_filter(&self, macs: &[[u8; 6]]) -> Result<()> {
         let expr = build_bpf_expression(macs);
+        self.set_bpf_filter_expr(&expr)
+    }
+
+    pub fn set_bpf_filter_expr(&self, expr: &str) -> Result<()> {
         let c_expr = CString::new(expr)?;
         let mut prog = BpfProgram {
             bf_len: 0,
@@ -216,7 +220,7 @@ impl PcapHandle {
         let _g = self.tx_lock.lock().unwrap();
         unsafe {
             if (self.lib.compile)(self.handle, &mut prog, c_expr.as_ptr(), 1, 0xFFFF_FFFF) < 0 {
-                return Err(anyhow!("pcap_compile failed for BPF filter"));
+                return Err(anyhow!("pcap_compile failed for BPF filter: {expr}"));
             }
             let rc = (self.lib.setfilter)(self.handle, &mut prog);
             (self.lib.freecode)(&mut prog);
