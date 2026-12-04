@@ -409,14 +409,21 @@ fn fmt_mac_bytes(m: &[u8]) -> String {
     m.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 
-fn build_raw_dhcp_discover(host_mac: [u8; 6], xid: u32, opt61_mac: [u8; 6]) -> Vec<u8> {
+fn build_raw_dhcp_discover_with_opt61(
+    host_mac: [u8; 6],
+    xid: u32,
+    opt61_payload: &[u8],
+) -> Vec<u8> {
     let mut opts = vec![
         0x63, 0x82, 0x53, 0x63, // Magic cookie
         53, 1, 1,               // DHCPDISCOVER
-        61, 7, 1, opt61_mac[0], opt61_mac[1], opt61_mac[2], opt61_mac[3], opt61_mac[4], opt61_mac[5],
+        61, opt61_payload.len() as u8,
+    ];
+    opts.extend_from_slice(opt61_payload);
+    opts.extend_from_slice(&[
         55, 4, 1, 3, 6, 15,     // Parameter Request List
         255,                    // End
-    ];
+    ]);
     while opts.len() < 64 {
         opts.push(0);
     }
@@ -518,25 +525,52 @@ pub fn run_wifi_dhcp_diag(adapter_guid_or_desc: &str, host_mac_str: &str, host_i
         .ok_or_else(|| anyhow!("未在 Npcap 设备列表中找到适配器 {adapter_guid_or_desc:?}"))?;
 
     let host_mac = parse_mac_colon(host_mac_str)?;
-    let pcap = PcapHandle::open_with_promisc(&matched.0, false)?;
+    let pcap = Arc::new(PcapHandle::open_with_promisc(&matched.0, false)?);
     pcap.set_bpf_filter_expr("udp port 67 or udp port 68")?;
 
-    println!("=== Wi-Fi DHCP A/B Control Diagnostic ===");
+    println!("=== Wi-Fi DHCP A/B/C Control Diagnostic ===");
     println!("Adapter : {} ({})", matched.1, matched.0);
     println!("Host MAC: {} | Host IP: {}", fmt_mac_bytes(&host_mac), host_ip);
     println!("BPF     : udp port 67 or udp port 68");
 
+    let stop_rx = Arc::new(AtomicBool::new(false));
+    let (rx_tx, rx_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    {
+        let pcap_rx = Arc::clone(&pcap);
+        let stop_flag = Arc::clone(&stop_rx);
+        std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                if let Some(pkt) = pcap_rx.next_frame() {
+                    if rx_tx.send(pkt).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     let vmac_hex = generate_spoofed_mac();
     let vmac = parse_mac_hex(&vmac_hex)?;
-    let stages: [(&str, [u8; 6], u32); 2] = [
-        ("Stage A (Host Clone: flags=0x0000, udp.csum=0x0000, chaddr=HostMAC, opt61=HostMAC)", host_mac, 0x4859_4401),
-        ("Stage B (Option 61 Fission: flags=0x0000, udp.csum=0x0000, chaddr=HostMAC, opt61=RandomVMAC)", vmac, 0x4859_4402),
+    let opt61_a = vec![1, host_mac[0], host_mac[1], host_mac[2], host_mac[3], host_mac[4], host_mac[5]];
+    let opt61_b = vec![1, vmac[0], vmac[1], vmac[2], vmac[3], vmac[4], vmac[5]];
+    // RFC 4361 Client-ID: 0xFF + 4-byte IAID + DUID-LLT/LL (type=3, hw=1, vmac)
+    let opt61_c = vec![
+        0xFF, 0x48, 0x59, 0x44, 0x03, // IAID
+        0x00, 0x03, 0x00, 0x01,       // DUID-LL Ethernet
+        vmac[0], vmac[1], vmac[2], vmac[3], vmac[4], vmac[5],
     ];
 
-    for (label, opt61_mac, xid) in stages {
+    let stages: [(&str, Vec<u8>, u32); 3] = [
+        ("Stage A (Host Clone: flags=0x0000, udp.csum=0x0000, chaddr=HostMAC, opt61=0x01+HostMAC)", opt61_a, 0x4859_4401),
+        ("Stage B (Option 61 MAC Fission: flags=0x0000, udp.csum=0x0000, chaddr=HostMAC, opt61=0x01+RandomVMAC)", opt61_b, 0x4859_4402),
+        ("Stage C (Option 61 RFC4361 IAID+DUID: flags=0x0000, udp.csum=0x0000, chaddr=HostMAC, opt61=0xFF+IAID+DUID)", opt61_c, 0x4859_4403),
+    ];
+
+    for (label, opt61_payload, xid) in stages {
+        while rx_rx.try_recv().is_ok() {}
         println!("\n--- {label} ---");
-        println!("  opt61 MAC = {}, xid = 0x{xid:08X}", fmt_mac_bytes(&opt61_mac));
-        let frame = build_raw_dhcp_discover(host_mac, xid, opt61_mac);
+        println!("  opt61={} xid=0x{xid:08X}", hex::encode(&opt61_payload));
+        let frame = build_raw_dhcp_discover_with_opt61(host_mac, xid, &opt61_payload);
         let start = std::time::Instant::now();
         let mut next_tx = Duration::ZERO;
         let mut tx_cnt = 0usize;
@@ -549,7 +583,7 @@ pub fn run_wifi_dhcp_diag(adapter_guid_or_desc: &str, host_mac_str: &str, host_i
                 tx_cnt += 1;
                 next_tx += Duration::from_secs(2);
             }
-            if let Some(pkt) = pcap.next_frame() {
+            if let Ok(pkt) = rx_rx.recv_timeout(Duration::from_millis(100)) {
                 rx_udp_dhcp += 1;
                 if let Some((rx_xid, yiaddr, msg_type, eth_dst)) = parse_dhcp_offer_info(&pkt) {
                     println!(
@@ -578,6 +612,7 @@ pub fn run_wifi_dhcp_diag(adapter_guid_or_desc: &str, host_mac_str: &str, host_i
         }
     }
 
+    stop_rx.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -692,8 +727,9 @@ pub(crate) fn patch_wifi_proxy_tx_frame(
         return (out, None);
     }
 
-    // Set BOOTP BROADCAST flag + align chaddr with host_mac
-    out[bootp_off + 10] |= 0x80;
+    // Keep BOOTP flags = 0x0000 (unicast) and align chaddr with host_mac
+    // (campus Wi-Fi AP/AC drops broadcast-flagged DHCP replies but delivers unicast to host_mac).
+    out[bootp_off + 10] &= 0x7F;
     out[bootp_off + 28..bootp_off + 34].copy_from_slice(&host_mac);
 
     // Inject DHCP Option 61 (Client-ID = 0x01 + client_mac) before 0xFF End option if absent
@@ -806,7 +842,7 @@ mod tests {
         assert!(diag.is_some());
         assert_eq!(&patched[6..12], &host_mac);
         assert_eq!(&patched[70..76], &host_mac);
-        assert_ne!(patched[52] & 0x80, 0);
+        assert_eq!(patched[52] & 0x80, 0);
         assert!(has_dhcp_option_61(&patched));
 
         let expected_ip_len = ip_len + 9;
