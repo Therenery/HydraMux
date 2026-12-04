@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 #[serde(rename_all = "snake_case")]
 pub enum NICType {
     PhysicalEthernet,
+    #[serde(rename = "hyperv_fission")]
     HyperVFission,
     Wifi,
     UsbTethering,

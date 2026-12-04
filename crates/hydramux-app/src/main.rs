@@ -60,6 +60,7 @@ struct FrontendAssets;
 #[serde(rename_all = "camelCase")]
 struct TelemetrySnapshot {
     running: bool,
+    fissioning: bool,
     mode: String,
     total_rx_bps: u64,
     total_tx_bps: u64,
@@ -80,6 +81,17 @@ struct NICTelemetryRow {
     latency_ms: i64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct AppSettings {
+    mode: String,
+    route_direct: bool,
+    portal_gateway_ip: String,
+    fission_count: usize,
+    allow_unlock: bool,
+    selected_adapter: String,
+}
+
 struct AppState {
     engine: Arc<Engine>,
     npcap: Arc<NpcapManager>,
@@ -89,6 +101,8 @@ struct AppState {
     pipe: PipeClient,
     cred_path: PathBuf,
     snap_path: PathBuf,
+    settings_path: PathBuf,
+    fissioning: std::sync::atomic::AtomicBool,
     runtime: Mutex<RuntimeState>,
 }
 
@@ -129,6 +143,13 @@ impl AppState {
                 accounts.set_accounts(creds);
             }
         }
+        let settings_path = base.join("settings.json");
+        let saved_mode = std::fs::read(&settings_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<AppSettings>(&b).ok())
+            .map(|s| s.mode)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "clash".into());
 
         Self {
             engine,
@@ -139,9 +160,11 @@ impl AppState {
             pipe: PipeClient::default(),
             cred_path,
             snap_path: base.join("fission_snapshot.json"),
+            settings_path,
+            fissioning: std::sync::atomic::AtomicBool::new(false),
             runtime: Mutex::new(RuntimeState {
                 running_engine: None,
-                mode: "clash".into(),
+                mode: saved_mode,
                 prev_rx: HashMap::new(),
                 prev_tx: HashMap::new(),
                 last_sample: Instant::now(),
@@ -631,6 +654,22 @@ async fn route_request(
         }
         ("POST", "/api/hyperv/fission") => match serde_json::from_slice::<FissionReq>(body) {
             Ok(req) => {
+                use std::sync::atomic::Ordering;
+                if st
+                    .fissioning
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return ("409 Conflict", "text/plain; charset=utf-8".into(), "虚拟网卡裂变正在进行中，请勿重复点击".as_bytes().to_vec());
+                }
+                struct FissionGuard<'a>(&'a std::sync::atomic::AtomicBool);
+                impl Drop for FissionGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = FissionGuard(&st.fissioning);
+
                 st.runtime.lock().unwrap().fission_logs.clear();
                 if NpcapManager::is_available() {
                     let target_key = discover_ipv4_nics()
@@ -718,6 +757,10 @@ async fn route_request(
             }
             ("200 OK", "application/json".into(), b"{}".to_vec())
         }
+        ("GET", "/api/accounts") => {
+            let creds = dpapi::load_encrypted_credentials(&st.cred_path).unwrap_or_default();
+            json_ok(&creds)
+        }
         ("POST", "/api/accounts") => match serde_json::from_slice::<Vec<PortalCredential>>(body) {
             Ok(creds) => match dpapi::save_encrypted_credentials(&st.cred_path, &creds) {
                 Ok(_) => {
@@ -726,6 +769,27 @@ async fn route_request(
                 }
                 Err(e) => ("500 Internal Server Error", "text/plain".into(), e.to_string().into_bytes()),
             },
+            Err(e) => ("400 Bad Request", "text/plain".into(), e.to_string().into_bytes()),
+        },
+        ("GET", "/api/settings") => {
+            let s = std::fs::read(&st.settings_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<AppSettings>(&b).ok())
+                .unwrap_or(AppSettings {
+                    mode: "clash".into(),
+                    route_direct: true,
+                    portal_gateway_ip: String::new(),
+                    fission_count: 2,
+                    allow_unlock: false,
+                    selected_adapter: String::new(),
+                });
+            json_ok(&s)
+        }
+        ("POST", "/api/settings") => match serde_json::from_slice::<AppSettings>(body) {
+            Ok(s) => {
+                let _ = std::fs::write(&st.settings_path, serde_json::to_vec_pretty(&s).unwrap_or_default());
+                ("200 OK", "application/json".into(), b"{}".to_vec())
+            }
             Err(e) => ("400 Bad Request", "text/plain".into(), e.to_string().into_bytes()),
         },
         ("POST", "/api/clash/scripts") => {
@@ -804,6 +868,7 @@ fn build_telemetry(st: &AppState) -> TelemetrySnapshot {
 
     TelemetrySnapshot {
         running: rt.running_engine.is_some(),
+        fissioning: st.fissioning.load(std::sync::atomic::Ordering::Relaxed),
         mode: rt.mode.clone(),
         total_rx_bps: total_rx,
         total_tx_bps: total_tx,

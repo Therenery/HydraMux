@@ -42,6 +42,7 @@ export interface FissionStepEvent {
 
 export interface TelemetrySnapshot {
   running: boolean;
+  fissioning: boolean;
   mode: 'clash' | 'standalone';
   totalRxBps: number;
   totalTxBps: number;
