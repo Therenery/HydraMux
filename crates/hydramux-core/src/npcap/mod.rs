@@ -12,7 +12,7 @@ use stack::VirtualStack;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::DuplexStream;
 
@@ -113,6 +113,7 @@ impl NpcapManager {
         let rx_total = Arc::new(AtomicUsize::new(0));
         let rx_dhcp = Arc::new(AtomicUsize::new(0));
         let tx_total = Arc::new(AtomicUsize::new(0));
+        let first_dhcp_diag: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         {
             let mut g = self.inner.write().unwrap();
@@ -152,11 +153,14 @@ impl NpcapManager {
                         if dst_mac == hmac || is_bcast {
                             let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
                             if ethertype == 0x0800 && frame.len() >= 34 {
+                                let ihl = ((frame[14] & 0x0f) as usize) * 4;
+                                let udp_off = 14 + ihl;
                                 let dst_ip = Ipv4Addr::new(frame[30], frame[31], frame[32], frame[33]);
-                                let is_dhcp_reply = frame.len() >= 42
+                                let is_dhcp_reply = ihl >= 20
+                                    && frame.len() >= udp_off + 8
                                     && frame[23] == 17
-                                    && u16::from_be_bytes([frame[34], frame[35]]) == 67
-                                    && u16::from_be_bytes([frame[36], frame[37]]) == 68;
+                                    && u16::from_be_bytes([frame[udp_off], frame[udp_off + 1]]) == 67
+                                    && u16::from_be_bytes([frame[udp_off + 2], frame[udp_off + 3]]) == 68;
                                 if is_dhcp_reply {
                                     rx_dhcp_t.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -173,13 +177,14 @@ impl NpcapManager {
                                     }
                                 }
                                 if is_dhcp_reply || (!matched_ip && (is_bcast || dst_ip == Ipv4Addr::BROADCAST)) {
+                                    let chaddr_off = udp_off + 8 + 28;
                                     for (vmac, st) in &g.stacks_by_mac {
                                         let mut f = frame.clone();
                                         f[0..6].copy_from_slice(vmac);
-                                        if is_dhcp_reply && f.len() >= 76 && &f[70..76] == &hmac {
-                                            f[70..76].copy_from_slice(vmac);
-                                            f[40] = 0;
-                                            f[41] = 0;
+                                        if is_dhcp_reply && f.len() >= chaddr_off + 6 && &f[chaddr_off..chaddr_off + 6] == &hmac {
+                                            f[chaddr_off..chaddr_off + 6].copy_from_slice(vmac);
+                                            f[udp_off + 6] = 0;
+                                            f[udp_off + 7] = 0;
                                         }
                                         st.push_rx_frame(f);
                                     }
@@ -229,28 +234,18 @@ impl NpcapManager {
 
             let pcap_tx = Arc::clone(&pcap);
             let tx_total_t = Arc::clone(&tx_total);
+            let diag_tx = Arc::clone(&first_dhcp_diag);
             let stack = VirtualStack::start(
                 mac_bytes,
                 Arc::new(move |frame| {
                     tx_total_t.fetch_add(1, Ordering::Relaxed);
                     if let Some(hmac) = host_mac {
-                        let mut out = frame.to_vec();
-                        if out.len() >= 14 {
-                            out[6..12].copy_from_slice(&hmac);
-                            let ethertype = u16::from_be_bytes([out[12], out[13]]);
-                            if ethertype == 0x0806 && out.len() >= 42 {
-                                out[22..28].copy_from_slice(&hmac);
-                            } else if ethertype == 0x0800 && out.len() >= 42 + 12 && out[23] == 17 {
-                                // UDP DHCP client (sport=68, dport=67): set BOOTP BROADCAST flag + chaddr=host_mac
-                                // so AP/AC DHCP Snooping (eth.src == chaddr) passes while Option 61 Client-ID remains vmac.
-                                let sport = u16::from_be_bytes([out[34], out[35]]);
-                                let dport = u16::from_be_bytes([out[36], out[37]]);
-                                if sport == 68 && dport == 67 && out.len() >= 76 {
-                                    out[52] |= 0x80;
-                                    out[70..76].copy_from_slice(&hmac);
-                                    out[40] = 0;
-                                    out[41] = 0;
-                                }
+                        let (out, diag) = patch_wifi_proxy_tx_frame(frame, hmac, mac_bytes);
+                        if let Some(d) = diag {
+                            let mut g = diag_tx.lock().unwrap();
+                            if g.is_none() {
+                                tracing::info!("Wi-Fi Proxy-MAC first DHCP frame: {d}");
+                                *g = Some(d);
                             }
                         }
                         return pcap_tx.send_frame(&out);
@@ -287,13 +282,18 @@ impl NpcapManager {
                     let tx_cnt = tx_total.load(Ordering::Relaxed);
                     let rx_cnt = rx_total.load(Ordering::Relaxed);
                     let dhcp_cnt = rx_dhcp.load(Ordering::Relaxed);
+                    let diag_str = first_dhcp_diag
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| "未捕获到首帧 DHCP".into());
                     let msg = if wifi_proxy_mode && dhcp_cnt == 0 {
                         format!(
-                            "Wi-Fi AP/AC 拦截了 Proxy-MAC DHCP 请求（TX={tx_cnt}, RX={rx_cnt}, DHCP回包=0）。校园网无线接入点通常校验 802.11 关联 MAC 与 DHCP chaddr 一致，单张 WLAN 无法直接裂变；请改用有线网口裂变，或直接将 WLAN 与手机 USB/有线网卡叠加聚合。"
+                            "Wi-Fi AP/AC 未返回 DHCPOFFER（TX={tx_cnt}, RX={rx_cnt}, DHCP回包=0；首帧={diag_str}）。校园网无线接入点可能禁止单无线关联分配多 IP；可改用有线网口裂变，或直接将 WLAN 与手机 USB/有线网卡叠加聚合。"
                         )
                     } else {
                         format!(
-                            "DHCP 超时或被交换机端口安全拦截（TX={tx_cnt}, RX={rx_cnt}, DHCP回包={dhcp_cnt}），已自动销毁该虚拟实例"
+                            "DHCP 超时或被交换机端口安全拦截（TX={tx_cnt}, RX={rx_cnt}, DHCP回包={dhcp_cnt}；首帧={diag_str}），已自动销毁该虚拟实例"
                         )
                     };
                     on_progress(FissionStepEvent {
@@ -405,13 +405,248 @@ fn parse_mac_colon(mac: &str) -> Result<[u8; 6]> {
     parse_mac_hex(&clean)
 }
 
+fn fmt_mac_bytes(m: &[u8]) -> String {
+    m.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+}
+
+pub(crate) fn compute_ipv4_checksum(ip_hdr: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for (idx, chunk) in ip_hdr.chunks(2).enumerate() {
+        if idx == 5 {
+            continue;
+        }
+        let word = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]]) as u32
+        } else {
+            (chunk[0] as u32) << 8
+        };
+        sum += word;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub(crate) fn compute_udp_checksum(ip_hdr: &[u8], udp_seg: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    sum += u16::from_be_bytes([ip_hdr[12], ip_hdr[13]]) as u32;
+    sum += u16::from_be_bytes([ip_hdr[14], ip_hdr[15]]) as u32;
+    sum += u16::from_be_bytes([ip_hdr[16], ip_hdr[17]]) as u32;
+    sum += u16::from_be_bytes([ip_hdr[18], ip_hdr[19]]) as u32;
+    sum += 17u32;
+    sum += (udp_seg.len() as u16) as u32;
+
+    for (idx, chunk) in udp_seg.chunks(2).enumerate() {
+        if idx == 3 {
+            continue;
+        }
+        let word = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]]) as u32
+        } else {
+            (chunk[0] as u32) << 8
+        };
+        sum += word;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let res = !(sum as u16);
+    if res == 0 {
+        0xFFFF
+    } else {
+        res
+    }
+}
+
+pub(crate) fn has_dhcp_option_61(frame: &[u8]) -> bool {
+    if frame.len() < 34 {
+        return false;
+    }
+    let ihl = ((frame[14] & 0x0f) as usize) * 4;
+    let opts_start = 14 + ihl + 8 + 240;
+    if frame.len() <= opts_start || frame[opts_start - 4..opts_start] != [0x63, 0x82, 0x53, 0x63] {
+        return false;
+    }
+    let mut pos = opts_start;
+    while pos < frame.len() {
+        let code = frame[pos];
+        if code == 0 {
+            pos += 1;
+            continue;
+        }
+        if code == 255 {
+            break;
+        }
+        if code == 61 {
+            return true;
+        }
+        if pos + 1 >= frame.len() {
+            break;
+        }
+        let len = frame[pos + 1] as usize;
+        pos += 2 + len;
+    }
+    false
+}
+
+pub(crate) fn patch_wifi_proxy_tx_frame(
+    frame: &[u8],
+    host_mac: [u8; 6],
+    client_mac: [u8; 6],
+) -> (Vec<u8>, Option<String>) {
+    let mut out = frame.to_vec();
+    if out.len() < 14 {
+        return (out, None);
+    }
+    out[6..12].copy_from_slice(&host_mac);
+    let ethertype = u16::from_be_bytes([out[12], out[13]]);
+    if ethertype == 0x0806 && out.len() >= 42 {
+        out[22..28].copy_from_slice(&host_mac);
+        return (out, None);
+    }
+    if ethertype != 0x0800 || out.len() < 34 || out[23] != 17 {
+        return (out, None);
+    }
+    let ihl = ((out[14] & 0x0f) as usize) * 4;
+    let udp_off = 14 + ihl;
+    let bootp_off = udp_off + 8;
+    if ihl < 20 || out.len() < bootp_off + 34 {
+        return (out, None);
+    }
+    let sport = u16::from_be_bytes([out[udp_off], out[udp_off + 1]]);
+    let dport = u16::from_be_bytes([out[udp_off + 2], out[udp_off + 3]]);
+    if sport != 68 || dport != 67 {
+        return (out, None);
+    }
+
+    // Set BOOTP BROADCAST flag + align chaddr with host_mac
+    out[bootp_off + 10] |= 0x80;
+    out[bootp_off + 28..bootp_off + 34].copy_from_slice(&host_mac);
+
+    // Inject DHCP Option 61 (Client-ID = 0x01 + client_mac) before 0xFF End option if absent
+    let opts_start = bootp_off + 240;
+    if !has_dhcp_option_61(&out)
+        && out.len() > opts_start
+        && out[opts_start - 4..opts_start] == [0x63, 0x82, 0x53, 0x63]
+    {
+        let mut pos = opts_start;
+        let mut end_pos = None;
+        while pos < out.len() {
+            let code = out[pos];
+            if code == 0 {
+                pos += 1;
+                continue;
+            }
+            if code == 255 {
+                end_pos = Some(pos);
+                break;
+            }
+            if pos + 1 >= out.len() {
+                break;
+            }
+            let len = out[pos + 1] as usize;
+            pos += 2 + len;
+        }
+        if let Some(ep) = end_pos {
+            let opt61 = [
+                61u8,
+                7,
+                1,
+                client_mac[0],
+                client_mac[1],
+                client_mac[2],
+                client_mac[3],
+                client_mac[4],
+                client_mac[5],
+            ];
+            out.splice(ep..ep, opt61);
+            let old_ip_len = u16::from_be_bytes([out[16], out[17]]);
+            let new_ip_len = old_ip_len.saturating_add(opt61.len() as u16);
+            out[16..18].copy_from_slice(&new_ip_len.to_be_bytes());
+            let old_udp_len = u16::from_be_bytes([out[udp_off + 4], out[udp_off + 5]]);
+            let new_udp_len = old_udp_len.saturating_add(opt61.len() as u16);
+            out[udp_off + 4..udp_off + 6].copy_from_slice(&new_udp_len.to_be_bytes());
+        }
+    }
+
+    // Recompute IPv4 header checksum and UDP checksum
+    let ip_csum = compute_ipv4_checksum(&out[14..14 + ihl]);
+    out[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+    let udp_len = u16::from_be_bytes([out[udp_off + 4], out[udp_off + 5]]) as usize;
+    let udp_end = (udp_off + udp_len).min(out.len());
+    let udp_csum = compute_udp_checksum(&out[14..14 + ihl], &out[udp_off..udp_end]);
+    out[udp_off + 6..udp_off + 8].copy_from_slice(&udp_csum.to_be_bytes());
+
+    let flags = u16::from_be_bytes([out[bootp_off + 10], out[bootp_off + 11]]);
+    let opt61_ok = has_dhcp_option_61(&out);
+    let diag = format!(
+        "eth.src={} ip.csum=0x{:04X} udp.csum=0x{:04X} bootp.flags=0x{:04X} chaddr={} opt61={}",
+        fmt_mac_bytes(&out[6..12]),
+        ip_csum,
+        udp_csum,
+        flags,
+        fmt_mac_bytes(&out[bootp_off + 28..bootp_off + 34]),
+        opt61_ok
+    );
+    (out, Some(diag))
+}
+
 #[cfg(test)]
 mod tests {
     use super::ffi::build_bpf_expression;
+    use super::{compute_ipv4_checksum, compute_udp_checksum, has_dhcp_option_61, patch_wifi_proxy_tx_frame};
 
     #[test]
     fn test_dynamic_bpf_filter_expression() {
         let expr = build_bpf_expression(&[[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]]);
         assert_eq!(expr, "ether dst 02:11:22:33:44:55 or ether broadcast");
+    }
+
+    #[test]
+    fn test_patch_wifi_proxy_dhcp_checksum_and_option61() {
+        let host_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let client_mac = [0x0E, 0xAD, 0x4E, 0xE9, 0x21, 0x56];
+        // Build minimal Ethernet(14) + IPv4(20) + UDP(8) + BOOTP(240) + DHCP options(53=1, 255) = 286 bytes
+        let udp_len: u16 = 8 + 240 + 4;
+        let ip_len: u16 = 20 + udp_len;
+        let mut frame = vec![0u8; 14 + ip_len as usize];
+        frame[0..6].copy_from_slice(&[0xFF; 6]);
+        frame[6..12].copy_from_slice(&client_mac);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&ip_len.to_be_bytes());
+        frame[22] = 64;
+        frame[23] = 17;
+        frame[30..34].copy_from_slice(&[255, 255, 255, 255]);
+        frame[34..36].copy_from_slice(&68u16.to_be_bytes());
+        frame[36..38].copy_from_slice(&67u16.to_be_bytes());
+        frame[38..40].copy_from_slice(&udp_len.to_be_bytes());
+        frame[42] = 1; // BOOTREQUEST
+        frame[43] = 1; // Ethernet
+        frame[44] = 6;
+        frame[70..76].copy_from_slice(&client_mac);
+        frame[278..282].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
+        frame[282..285].copy_from_slice(&[53, 1, 1]);
+        frame[285] = 255;
+
+        let (patched, diag) = patch_wifi_proxy_tx_frame(&frame, host_mac, client_mac);
+        assert!(diag.is_some());
+        assert_eq!(&patched[6..12], &host_mac);
+        assert_eq!(&patched[70..76], &host_mac);
+        assert_ne!(patched[52] & 0x80, 0);
+        assert!(has_dhcp_option_61(&patched));
+
+        let expected_ip_len = ip_len + 9;
+        let expected_udp_len = udp_len + 9;
+        assert_eq!(u16::from_be_bytes([patched[16], patched[17]]), expected_ip_len);
+        assert_eq!(u16::from_be_bytes([patched[38], patched[39]]), expected_udp_len);
+        assert_eq!(
+            u16::from_be_bytes([patched[24], patched[25]]),
+            compute_ipv4_checksum(&patched[14..34])
+        );
+        let udp_csum = u16::from_be_bytes([patched[40], patched[41]]);
+        assert_ne!(udp_csum, 0);
+        assert_eq!(udp_csum, compute_udp_checksum(&patched[14..34], &patched[34..]));
     }
 }
