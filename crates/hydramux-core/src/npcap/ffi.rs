@@ -170,8 +170,12 @@ unsafe impl Send for PcapHandle {}
 unsafe impl Sync for PcapHandle {}
 
 impl PcapHandle {
-    /// Opens an Npcap handle with snaplen=65535, promisc=true, immediate_mode=true, buffer_size=8MB.
+    /// Opens an Npcap handle with snaplen=65535, configurable promiscuous mode, immediate_mode=true, buffer_size=8MB.
     pub fn open(device_name: &str) -> Result<Self> {
+        Self::open_with_promisc(device_name, true)
+    }
+
+    pub fn open_with_promisc(device_name: &str, promisc: bool) -> Result<Self> {
         let lib = WpcapLib::load()?;
         let c_dev = CString::new(device_name)?;
         let mut errbuf = [0 as c_char; 256];
@@ -183,7 +187,7 @@ impl PcapHandle {
 
         unsafe {
             (lib.set_snaplen)(handle, 65535);
-            (lib.set_promisc)(handle, 1);
+            (lib.set_promisc)(handle, if promisc { 1 } else { 0 });
             (lib.set_immediate_mode)(handle, 1);
             (lib.set_buffer_size)(handle, 8 * 1024 * 1024); // 8MB kernel ring buffer
             (lib.set_timeout)(handle, 1);

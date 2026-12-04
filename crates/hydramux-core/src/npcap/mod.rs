@@ -11,7 +11,7 @@ use ffi::PcapHandle;
 use stack::VirtualStack;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::DuplexStream;
@@ -108,8 +108,11 @@ impl NpcapManager {
                 anyhow!("未在 Npcap 设备列表中找到适配器 {adapter_guid_or_desc:?}")
             })?;
 
-        let pcap = Arc::new(PcapHandle::open(&matched.0)?);
+        let pcap = Arc::new(PcapHandle::open_with_promisc(&matched.0, !wifi_proxy_mode)?);
         let running = Arc::new(AtomicBool::new(true));
+        let rx_total = Arc::new(AtomicUsize::new(0));
+        let rx_dhcp = Arc::new(AtomicUsize::new(0));
+        let tx_total = Arc::new(AtomicUsize::new(0));
 
         {
             let mut g = self.inner.write().unwrap();
@@ -131,12 +134,15 @@ impl NpcapManager {
         let mgr_rx = Arc::clone(self);
         let pcap_rx = Arc::clone(&pcap);
         let run_rx = Arc::clone(&running);
+        let rx_total_t = Arc::clone(&rx_total);
+        let rx_dhcp_t = Arc::clone(&rx_dhcp);
         std::thread::spawn(move || {
             while run_rx.load(Ordering::Relaxed) {
                 if let Some(mut frame) = pcap_rx.next_frame() {
                     if frame.len() < 14 {
                         continue;
                     }
+                    rx_total_t.fetch_add(1, Ordering::Relaxed);
                     let mut dst_mac = [0u8; 6];
                     dst_mac.copy_from_slice(&frame[0..6]);
                     let is_bcast = dst_mac == [0xFF; 6] || (dst_mac[0] & 0x01) == 1;
@@ -151,6 +157,9 @@ impl NpcapManager {
                                     && frame[23] == 17
                                     && u16::from_be_bytes([frame[34], frame[35]]) == 67
                                     && u16::from_be_bytes([frame[36], frame[37]]) == 68;
+                                if is_dhcp_reply {
+                                    rx_dhcp_t.fetch_add(1, Ordering::Relaxed);
+                                }
                                 let mut matched_ip = false;
                                 if !is_dhcp_reply {
                                     for (vmac, st) in &g.stacks_by_mac {
@@ -214,9 +223,11 @@ impl NpcapManager {
             });
 
             let pcap_tx = Arc::clone(&pcap);
+            let tx_total_t = Arc::clone(&tx_total);
             let stack = VirtualStack::start(
                 mac_bytes,
                 Arc::new(move |frame| {
+                    tx_total_t.fetch_add(1, Ordering::Relaxed);
                     if let Some(hmac) = host_mac {
                         let mut out = frame.to_vec();
                         if out.len() >= 14 {
@@ -266,13 +277,25 @@ impl NpcapManager {
                 Ok(ip) => ip,
                 Err(_) => {
                     self.remove_stack(if_index, mac_bytes);
+                    let tx_cnt = tx_total.load(Ordering::Relaxed);
+                    let rx_cnt = rx_total.load(Ordering::Relaxed);
+                    let dhcp_cnt = rx_dhcp.load(Ordering::Relaxed);
+                    let msg = if wifi_proxy_mode && dhcp_cnt == 0 {
+                        format!(
+                            "Wi-Fi AP/AC 拦截了 Proxy-MAC DHCP 请求（TX={tx_cnt}, RX={rx_cnt}, DHCP回包=0）。校园网无线接入点通常校验 802.11 关联 MAC 与 DHCP chaddr 一致，单张 WLAN 无法直接裂变；请改用有线网口裂变，或直接将 WLAN 与手机 USB/有线网卡叠加聚合。"
+                        )
+                    } else {
+                        format!(
+                            "DHCP 超时或被交换机端口安全拦截（TX={tx_cnt}, RX={rx_cnt}, DHCP回包={dhcp_cnt}），已自动销毁该虚拟实例"
+                        )
+                    };
                     on_progress(FissionStepEvent {
                         step: i,
                         vnic: vnic_name,
                         mac: mac_colon,
                         ipv4: None,
                         status: "rolled_back".into(),
-                        message: "DHCP 超时或被交换机端口安全拦截，已自动销毁该虚拟实例".into(),
+                        message: msg,
                     });
                     break;
                 }
